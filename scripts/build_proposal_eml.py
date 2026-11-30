@@ -1,12 +1,15 @@
 """Genera el EML de la propuesta con el formato Outlook de referencia y valida su contenido.
 
 Uso:
-  python -I build_proposal_eml.py <propuesta.json> <salida.eml> [--check-links]
+  python -I build_proposal_eml.py <propuesta.json> <salida.eml> [--validar-enlaces]
 
 Formato de texto dentro del JSON:
   - Enlaces: [texto](https://...)
   - Celdas y detalles: string o lista de líneas. "" agrega una línea en blanco;
     "+ texto" agrega un sub-ítem con sangría.
+  - "iniciativa" (opcional) se agrega al asunto: "<cliente> <iniciativa>: ...".
+  - "proyecto_en_curso" o "sin_handover": la propuesta no exige la fase de handover
+    (y con proyecto_en_curso tampoco la fase de entendimiento).
 Ver assets/example-proposal.json.
 """
 import html
@@ -28,7 +31,12 @@ TD = CELL + ";text-align:left"
 TABLE = ('<table role="presentation" style="border-collapse:collapse;border-spacing:0;margin:5px 0 8px;'
          'font-family:Aptos,Arial,sans-serif;font-size:11pt;line-height:1.2;color:rgb(0,0,0)">')
 DEFAULT_TO = [{"nombre": "", "email": "destinatario@dynatrace.com"}]
-SUBJECT = "{cliente}: Estimación de esfuerzo, horas y entregables"
+SUBJECT = "{titulo}: Estimación de esfuerzo, horas y entregables"
+INTRO = "Comparto la propuesta de servicios técnicos Dynatrace para {cliente}."
+CIERRE = "Regards,"
+SECCIONES = ["Resumen del contexto", "Alcance", "Prerrequisitos para iniciar", "Plan, fases y estrategia",
+             "Entregables", "Riesgos y mitigación", "No incluido", "Supuestos de estimación"]
+REQUIRED = ["cliente", "resumen", "alcance", "prerrequisitos", "fases", "entregables", "riesgos", "no_incluido"]
 
 
 def inline_html(s):
@@ -100,6 +108,34 @@ def greeting(to):
     return "Hola %s:" % join(h), "Hola %s:" % join(t)
 
 
+def html_page(body):
+    return f"""<!doctype html>
+<html lang="es">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<style type="text/css">p{{margin-top:0;margin-bottom:0}} table{{mso-table-lspace:0pt;mso-table-rspace:0pt}}</style>
+</head>
+<body dir="ltr" style="margin:0;padding:0;background-color:rgb(255,255,255);{FONT};text-align:left">
+{body}
+</body>
+</html>
+"""
+
+
+def make_message(to, cc, subject, body_text, body_html):
+    msg = EmailMessage(policy=SMTP)
+    msg["To"] = ", ".join(formataddr((r.get("nombre", ""), r["email"])) for r in to)
+    if cc:
+        msg["Cc"] = ", ".join(formataddr((r.get("nombre", ""), r["email"])) for r in cc)
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["MIME-Version"] = "1.0"
+    msg["X-Unsent"] = "1"
+    msg.set_content(body_text, charset="utf-8")
+    msg.add_alternative(body_html, subtype="html", charset="utf-8")
+    return msg
+
+
 def validate(p, total, errors, warnings):
     words = lambda s: len(inline_text(s).split())
     if words(p["resumen"]) > 40:
@@ -110,10 +146,11 @@ def validate(p, total, errors, warnings):
         errors.append("El alcance no menciona el total exacto: %s h" % fmt_h(total))
     fases = p["fases"]
     en_curso = p.get("proyecto_en_curso", False)
+    sin_ho = en_curso or p.get("sin_handover", False)
     nombre = lambda f: " ".join(lines(f["nombre"]))
-    if not en_curso:
-        if not nombre(fases[0]).startswith("1. Entendimiento"):
-            errors.append("La primera fase debe ser '1. Entendimiento, contextualización...'")
+    if not en_curso and not nombre(fases[0]).startswith("1. Entendimiento"):
+        errors.append("La primera fase debe ser '1. Entendimiento, contextualización...'")
+    if not sin_ho:
         if "handover" not in nombre(fases[-1]).lower():
             errors.append("La última fase debe ser 'Documentación y handover'")
         else:
@@ -134,6 +171,8 @@ def validate(p, total, errors, warnings):
     for key in ("prerrequisitos", "entregables", "no_incluido", "supuestos"):
         if not p.get(key):
             warnings.append("Sección vacía: %s" % key)
+    if " · " in json.dumps(p, ensure_ascii=False):
+        warnings.append("La propuesta usa ' · ' como separador; usar ' - ', ' / ' o ' | '")
 
 
 def check_links(p):
@@ -155,8 +194,10 @@ def build(p):
     to = p.get("para") or DEFAULT_TO
     g_html, g_text = greeting(to)
     cliente = p["cliente"]
-    intro = p.get("intro", "Comparto la propuesta de servicios técnicos Dynatrace para %s." % cliente)
-    cierre = p.get("cierre", "Regards,")
+    titulo = cliente + (" " + p["iniciativa"] if p.get("iniciativa") else "")
+    intro = p.get("intro", INTRO.format(cliente=cliente))
+    cierre = p.get("cierre", CIERRE)
+    s = SECCIONES
 
     fase_rows = [[cell_html(f["nombre"], nowrap=True), cell_html(f["actividades"]),
                   cell_html(fmt_h(f["horas"]), align="right")] for f in p["fases"]]
@@ -165,89 +206,78 @@ def build(p):
     nota = ('<p style="margin:0">%s</p>' % inline_html(p["nota_fases"])) if p.get("nota_fases") else ""
 
     secs = [
-        ("Resumen del contexto", '<p style="margin:0">%s</p>' % inline_html(p["resumen"])),
-        ("Alcance", '<p style="margin:0">%s</p>' % inline_html(p["alcance"])),
-        ("Prerrequisitos para iniciar", ul_html(p["prerrequisitos"])),
-        ("Plan, fases y estrategia",
-         table_html(["Fase", "Estrategia y actividades a alto nivel", "Duración (h)"], fase_rows, fmt_h(total)) + nota),
-        ("Entregables", table_html(["Entregable", "Detalle", "Valor aportado"], ent_rows)),
-        ("Riesgos y mitigación", table_html(["Riesgo", "Impacto", "Mitigación breve"], rie_rows)),
-        ("No incluido", ul_html(p["no_incluido"])),
+        (s[0], '<p style="margin:0">%s</p>' % inline_html(p["resumen"])),
+        (s[1], '<p style="margin:0">%s</p>' % inline_html(p["alcance"])),
+        (s[2], ul_html(p["prerrequisitos"])),
+        (s[3], table_html(["Fase", "Estrategia y actividades a alto nivel", "Duración (h)"], fase_rows, fmt_h(total))
+         + nota),
+        (s[4], table_html(["Entregable", "Detalle", "Valor aportado"], ent_rows)),
+        (s[5], table_html(["Riesgo", "Impacto", "Mitigación breve"], rie_rows)),
+        (s[6], ul_html(p["no_incluido"])),
     ]
     if p.get("supuestos"):
-        secs.append(("Supuestos de estimación", ul_html(p["supuestos"])))
+        secs.append((s[7], ul_html(p["supuestos"])))
 
-    body_html = f"""<!doctype html>
-<html lang="es">
-<head>
-<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-<style type="text/css">p{{margin-top:0;margin-bottom:0}} table{{mso-table-lspace:0pt;mso-table-rspace:0pt}}</style>
-</head>
-<body dir="ltr" style="margin:0;padding:0;background-color:rgb(255,255,255);{FONT};text-align:left">
-<p style="margin:0;line-height:1.25">{g_html}</p>
+    body_html = html_page(f"""<p style="margin:0;line-height:1.25">{g_html}</p>
 <p style="margin:0 0 8px;line-height:1.25">{inline_html(intro)}</p>
 <ol start="1" style="margin:9px 0 5px 22px;padding-left:18px;background-color:rgb(255,255,255)">
 {chr(10).join(section_html(t, b) for t, b in secs)}
 </ol>
-<p style="margin:8px 0 0;line-height:1.25">{html.escape(cierre)}</p>
-</body>
-</html>
-"""
+<p style="margin:8px 0 0;line-height:1.25">{html.escape(cierre)}</p>""")
 
     t = [g_text, "", intro, ""]
     n = 0
+
     def head(title):
         nonlocal n
         n += 1
         t.extend(["  %d.  %s" % (n, title), ""])
-    head("Resumen del contexto"); t += [inline_text(p["resumen"]), ""]
-    head("Alcance"); t += [inline_text(p["alcance"]), ""]
-    head("Prerrequisitos para iniciar"); t += ["     *   " + inline_text(x) for x in p["prerrequisitos"]] + [""]
-    head("Plan, fases y estrategia")
+    head(s[0]); t += [inline_text(p["resumen"]), ""]
+    head(s[1]); t += [inline_text(p["alcance"]), ""]
+    head(s[2]); t += ["     *   " + inline_text(x) for x in p["prerrequisitos"]] + [""]
+    head(s[3])
     for f in p["fases"]:
         t.append("%s | %s h" % (" ".join(lines(f["nombre"])), fmt_h(f["horas"])))
         t += ["    " + inline_text(x) if x else "" for x in lines(f["actividades"])]
     t += ["Total | %s h" % fmt_h(total), ""]
     if p.get("nota_fases"):
         t += [inline_text(p["nota_fases"]), ""]
-    head("Entregables")
+    head(s[4])
     for e in p["entregables"]:
         t.append("- %s: %s Valor: %s" % (inline_text(e["entregable"]),
                                          " ".join(inline_text(x) for x in lines(e["detalle"]) if x),
                                          inline_text(e["valor"])))
     t.append("")
-    head("Riesgos y mitigación")
+    head(s[5])
     for r in p["riesgos"]:
         t.append("- %s Impacto: %s Mitigación: %s" % (inline_text(r["riesgo"]), inline_text(r["impacto"]),
                                                       " ".join(inline_text(x) for x in lines(r["mitigacion"]) if x)))
     t.append("")
-    head("No incluido"); t += ["     *   " + inline_text(x) for x in p["no_incluido"]] + [""]
+    head(s[6]); t += ["     *   " + inline_text(x) for x in p["no_incluido"]] + [""]
     if p.get("supuestos"):
-        head("Supuestos de estimación"); t += ["     *   " + inline_text(x) for x in p["supuestos"]] + [""]
+        head(s[7]); t += ["     *   " + inline_text(x) for x in p["supuestos"]] + [""]
     t += [cierre]
     body_text = "\n".join(t) + "\n"
 
-    msg = EmailMessage(policy=SMTP)
-    msg["To"] = ", ".join(formataddr((r.get("nombre", ""), r["email"])) for r in to)
-    if p.get("cc"):
-        msg["Cc"] = ", ".join(formataddr((r.get("nombre", ""), r["email"])) for r in p["cc"])
-    msg["Subject"] = p.get("asunto") or SUBJECT.format(cliente=cliente)
-    msg["Date"] = formatdate(localtime=True)
-    msg["MIME-Version"] = "1.0"
-    msg["X-Unsent"] = "1"
-    msg.set_content(body_text, charset="utf-8")
-    msg.add_alternative(body_html, subtype="html", charset="utf-8")
-    return msg, total
+    subject = p.get("asunto") or SUBJECT.format(titulo=titulo)
+    return make_message(to, p.get("cc"), subject, body_text, body_html), total
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) < 3:
+        print(__doc__)
+        sys.exit(2)
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     p = json.loads(src.read_text(encoding="utf-8"))
+    faltan = [k for k in REQUIRED if k not in p]
+    if faltan:
+        print("ERROR: faltan campos obligatorios: " + ", ".join(faltan))
+        sys.exit(1)
     msg, total = build(p)
     errors, warnings = [], []
     validate(p, total, errors, warnings)
-    if "--check-links" in sys.argv:
+    if "--validar-enlaces" in sys.argv:
         urls, bad = check_links(p)
         print("Enlaces revisados: %d" % len(urls))
         errors += ["Enlace no disponible: %s (%s)" % b for b in bad]
@@ -258,7 +288,7 @@ def main():
             print("ERROR:", e)
         sys.exit(1)
     out.write_bytes(msg.as_bytes())
-    print("OK %s | Asunto: %s | Para: %s | Total: %s h | Fases: %s"
+    print("Generado %s | Asunto: %s | Para: %s | Total: %s h | Fases: %s"
           % (out, msg["Subject"], msg["To"], fmt_h(total), " + ".join(fmt_h(f["horas"]) for f in p["fases"])))
 
 
